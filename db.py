@@ -27,7 +27,7 @@ SessionLocal = sessionmaker(
 # Base 클래스
 Base = declarative_base()
 
-# ✅ Dependency 용 함수 (FastAPI에서 Session 주입 가능)
+# Dependency 용 함수 (FastAPI에서 Session 주입 가능)
 def get_db():
     db = SessionLocal()
     try:
