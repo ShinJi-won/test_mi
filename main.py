@@ -14,7 +14,8 @@ app = FastAPI(title="AI Image Classifier API")
 
 origins = [
     "http://localhost:3000",       
-    "https://d3s00e84xvu6qq.cloudfront.net"
+    "https://d3s00e84xvu6qq.cloudfront.net",
+    "https://momo-project.shop"
 ]
 
 # CORS 설정
@@ -24,6 +25,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+  
 )
 
 # 라우터 등록
