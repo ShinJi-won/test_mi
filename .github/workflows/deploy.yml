@@ -1,4 +1,4 @@
-name: Build & Push to ECR (Full GitOps Automation)
+name: Build, Push to ECR and Deploy to ECS
 
 on:
   push:
@@ -8,15 +8,23 @@ on:
     paths-ignore:
       - 'deployment.yaml'
 
+env:
+  AWS_REGION: ap-southeast-2
+  ECR_REPOSITORY: mini
+  ECS_CLUSTER: mini-cluster
+  ECS_SERVICE: mini-service
+  ECS_CONTAINER: mini-container
+
 jobs:
-  build-and-push:
+  build-and-deploy:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write   # deployment.yaml 커밋/푸시용
 
     steps:
     - name: Checkout source code
       uses: actions/checkout@v3
       with:
-        # 워크플로우가 직접 commit/push 할 수 있도록 토큰 권한 부여
         token: ${{ secrets.GITHUB_TOKEN }}
 
     - name: Configure AWS credentials
@@ -24,13 +32,13 @@ jobs:
       with:
         aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
         aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-        aws-region: ap-southeast-2
+        aws-region: ${{ env.AWS_REGION }}
 
     - name: Login to Amazon ECR
       id: login-ecr
       uses: aws-actions/amazon-ecr-login@v1
 
-    # 이미지 태그를 커밋 SHA의 앞 7자리로 사용 -> 매번 고유한 태그가 생성됨
+    # 이미지 태그 = 커밋 SHA 앞 7자리 -> 매번 고유한 태그
     - name: Set image tag
       id: vars
       run: echo "tag=$(echo $GITHUB_SHA | cut -c1-7)" >> $GITHUB_OUTPUT
@@ -38,34 +46,68 @@ jobs:
     - name: Build, tag, and push image to Amazon ECR
       env:
         ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
-        ECR_REPOSITORY: mini
         IMAGE_TAG: ${{ steps.vars.outputs.tag }}
       run: |
         docker build -t $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG .
         docker push $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG
 
-    # deployment.yaml 안의 이미지 태그 줄을 새 태그로 치환
+    # 현재 서비스의 태스크 정의를 복사해 이미지 태그만 바꾼 새 개정을 만들고 배포
+    - name: Deploy to ECS
+      env:
+        ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+        IMAGE_TAG: ${{ steps.vars.outputs.tag }}
+      run: |
+        TD_ARN=$(aws ecs describe-services \
+          --cluster $ECS_CLUSTER --services $ECS_SERVICE \
+          --query 'services[0].taskDefinition' --output text)
+
+        aws ecs describe-task-definition --task-definition $TD_ARN \
+          --query taskDefinition > td.json
+
+        NEW_IMAGE="$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
+
+        jq --arg IMG "$NEW_IMAGE" --arg C "$ECS_CONTAINER" '
+          .containerDefinitions |= map(if .name==$C then .image=$IMG else . end)
+          | del(.taskDefinitionArn,.revision,.status,.requiresAttributes,
+                .compatibilities,.registeredAt,.registeredBy)' \
+          td.json > new-td.json
+
+        NEW_ARN=$(aws ecs register-task-definition \
+          --cli-input-json file://new-td.json \
+          --query 'taskDefinition.taskDefinitionArn' --output text)
+
+        aws ecs update-service \
+          --cluster $ECS_CLUSTER --service $ECS_SERVICE \
+          --task-definition $NEW_ARN --force-new-deployment
+
+        echo "Deployed: $NEW_IMAGE"
+        echo "Task definition: $NEW_ARN"
+
+    # (선택) deployment.yaml에 이미지 태그를 기록. 파일이 없으면 건너뜀
     - name: Update deployment.yaml with new image tag
       env:
         ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
-        ECR_REPOSITORY: test-backend
         IMAGE_TAG: ${{ steps.vars.outputs.tag }}
       run: |
-        sed -i "s|image: .*test-backend:.*|image: $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG|" deployment.yaml
-        cat deployment.yaml | grep image:
+        if [ -f deployment.yaml ]; then
+          sed -i "s|image: .*mini:.*|image: $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG|" deployment.yaml
+          grep image: deployment.yaml
+        else
+          echo "deployment.yaml 없음, 건너뜀"
+        fi
 
-    # 변경된 deployment.yaml을 다시 레포에 commit & push
-    # -> ArgoCD가 이 변경(Git 내용이 진짜로 바뀜)을 감지해서 자동 배포함
     - name: Commit and push updated deployment.yaml
       run: |
-        git config user.name "github-actions[bot]"
-        git config user.email "github-actions[bot]@users.noreply.github.com"
-        git add deployment.yaml
-        git commit -m "chore: deploy image ${{ steps.vars.outputs.tag }} [skip ci]" || echo "변경사항 없음, 커밋 생략"
-        git push origin main
+        if [ -f deployment.yaml ]; then
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add deployment.yaml
+          git commit -m "chore: deploy image ${{ steps.vars.outputs.tag }} [skip ci]" || echo "변경사항 없음, 커밋 생략"
+          git push origin main
+        fi
 
-    - name: Build Complete
+    - name: Done
       run: |
-        echo "이미지 빌드 + ECR 푸시 + deployment.yaml 자동 업데이트 완료!"
+        echo "이미지 빌드, ECR 푸시, ECS 배포 요청 완료"
         echo "Image tag: ${{ steps.vars.outputs.tag }}"
-        echo "ArgoCD가 이 변경을 감지해서 자동으로 배포합니다 (최대 3분 소요)"
+        echo "ECS 콘솔에서 배포 완료와 대상 그룹 healthy를 확인하세요 (몇 분 소요)"
